@@ -1,0 +1,231 @@
+# -------------------------------------------------------------------
+# AUTOMATION 1: EV Charging Logic for Holidays & Weekends
+# -------------------------------------------------------------------
+- alias: "EV Charge: Holiday Daytime v3"
+  description: "Weekend EV charging balance automation with predictive netting calculations"
+  trigger:
+    - trigger: time_pattern
+      minutes: "/1"
+  condition:
+    - condition: state
+      entity_id: input_boolean.ev_manual_charge
+      state: "off"
+    - condition: template
+      value_template: |
+        {{ (is_state('binary_sensor.workday_sensor', 'off') or 
+            is_state('binary_sensor.holiday_pl', 'on')) and 
+            is_state('sun.sun', 'above_horizon') }}
+  action:
+    - action: homeassistant.update_entity
+      target:
+        entity_id: sensor.hourly_net_energy_balance
+    - delay: "00:00:02"
+    - variables:
+        raw_balance: "{{ states('sensor.hourly_net_energy_balance') | float(0) }}"
+        bank_kwh: "{{ -raw_balance | float(0) }}"
+        mins_passed: "{{ [1, now().minute]|max }}"
+        mins_left: "{{ [0, 58 - now().minute]|max }}"
+        is_on: "{{ is_state('switch.shelly1pmgen4_garage', 'on') }}"
+        cur_prod_kw: "{{ (states('sensor.statistical_characteristic') | float(0) / 1000) | round(2) }}"
+        speed: |
+          {% if is_on and bank_kwh < 0.1 %}
+            {{ (states('sensor.statistical_characteristic') | float(0) / 1000 / 60) | abs }}
+          {% else %}
+            {{ ([0, bank_kwh]|max / mins_passed) | float(0) }}
+          {% endif %}
+        time_bank: "{{ (bank_kwh / 3.0 * 60) | float(0) }}"
+        future_kwh: "{{ (mins_left * speed) | float(0) }}"
+        time_future: "{{ (future_kwh / 3.0 * 60) | float(0) }}"
+        total_mins: "{{ (time_bank + time_future) | int }}"
+        off_time: "{{ (now() + timedelta(minutes=[0, total_mins]|max)).strftime('%H:%M:%S') }}"
+        is_by_script: "{{ is_state('input_boolean.ev_charge_by_script', 'on') }}"
+    - action: logbook.log
+      data:
+        name: "EV MONITOR (HOLIDAY)"
+        message: >-
+          {% set mode = '(Low Solar Production) ' if (40 <= now().minute < 58 and bank_kwh < 0.5) else '' %}
+          {{ mode }}Energy Bank: {{ bank_kwh|round(2) }} kWh. Forecast: {{ future_kwh|round(2) }} kWh (Current Output: {{ cur_prod_kw }} kW).
+          Plan: {{ time_bank|int }}+{{ time_future|int }}={{ total_mins }} min. Scheduled Shutdown at {{ off_time }}
+    - choose:
+        # Condition A: Hour boundary reached or balance exhausted
+        - conditions:
+            - condition: template
+              value_template: |
+                {{ now().minute >= 58 or (is_on and is_by_script and total_mins <= 0) }}
+          sequence:
+            - action: logbook.log
+              data:
+                name: "--- SHELLY OFF ---"
+                message: "🔴 Automated Shelly Relay Shutdown"
+            - action: switch.turn_off
+              target:
+                entity_id: switch.shelly1pmgen4_garage
+            - action: input_boolean.turn_off
+              target:
+                entity_id: input_boolean.ev_charge_by_script
+        # Condition B: Sufficient capacity to start charging
+        - conditions:
+            - condition: template
+              value_template: "{{ not is_on and bank_kwh >= 0.5 }}"
+          sequence:
+            - action: logbook.log
+              data:
+                name: "--- SHELLY ON ---"
+                message: "🟢 Automated Shelly Relay Startup: Sufficient Energy Bank Available"
+            - action: switch.turn_on
+              target:
+                entity_id: switch.shelly1pmgen4_garage
+            - action: input_boolean.turn_on
+              target:
+                entity_id: input_boolean.ev_charge_by_script
+        # Condition C: Low solar buffer charging near hour-end
+        - conditions:
+            - condition: template
+              value_template: "{{ not is_on and 0.1 <= bank_kwh < 0.5 and 40 <= now().minute < 58 }}"
+          sequence:
+            - action: logbook.log
+              data:
+                name: "--- SHELLY ON ---"
+                message: "🟢 Automated Shelly Relay Startup: Low Solar Harvesting Window"
+            - action: switch.turn_on
+              target:
+                entity_id: switch.shelly1pmgen4_garage
+            - action: input_boolean.turn_on
+              target:
+                entity_id: input_boolean.ev_charge_by_script
+        # Condition D: Keep track of remaining runtime
+        - conditions:
+            - condition: template
+              value_template: "{{ is_on and is_by_script }}"
+          sequence:
+            - variables:
+                last_ch: "{{ states.switch.shelly1pmgen4_garage.last_changed }}"
+                work_time: "{{ ((now() - last_ch).total_seconds() / 60) | int }}"
+            - if:
+                - condition: template
+                  value_template: "{{ work_time >= total_mins }}"
+              then:
+                - action: logbook.log
+                  data:
+                    name: "--- SHELLY OFF ---"
+                    message: "🔴 Automated Shelly Relay Shutdown: Allocated Netting Window Expired"
+                - action: switch.turn_off
+                  target:
+                    entity_id: switch.shelly1pmgen4_garage
+                - action: input_boolean.turn_off
+                  target:
+                    entity_id: input_boolean.ev_charge_by_script
+
+# -------------------------------------------------------------------
+# AUTOMATION 2: EV Charging Logic for Workdays
+# -------------------------------------------------------------------
+- alias: "EV Charge: Workday Morning v3"
+  description: "Workday EV charging balance automation with dynamic logging and netting constraints"
+  trigger:
+    - trigger: time_pattern
+      minutes: "/1"
+  condition:
+    - condition: state
+      entity_id: input_boolean.ev_manual_charge
+      state: "off"
+    - condition: template
+      value_template: |
+        {{ is_state('binary_sensor.workday_sensor', 'on') and 
+           is_state('sun.sun', 'above_horizon') and 
+           now().hour < 18 }}
+  action:
+    - action: homeassistant.update_entity
+      target:
+        entity_id: sensor.hourly_net_energy_balance
+    - delay: "00:00:02"
+    - variables:
+        raw_balance: "{{ states('sensor.hourly_net_energy_balance') | float(0) }}"
+        bank_kwh: "{{ -raw_balance | float(0) }}"
+        mins_passed: "{{ [1, now().minute]|max }}"
+        mins_left: "{{ [0, 58 - now().minute]|max }}"
+        is_on: "{{ is_state('switch.shelly1pmgen4_garage', 'on') }}"
+        cur_prod_kw: "{{ (states('sensor.statistical_characteristic') | float(0) / 1000) | round(2) }}"
+        speed: |
+          {% if is_on and bank_kwh < 0.1 %}
+            {{ (states('sensor.statistical_characteristic') | float(0) / 1000 / 60) | abs }}
+          {% else %}
+            {{ ([0, bank_kwh]|max / mins_passed) | float(0) }}
+          {% endif %}
+        time_bank: "{{ (bank_kwh / 3.0 * 60) | float(0) }}"
+        future_kwh: "{{ (mins_left * speed) | float(0) }}"
+        time_future: "{{ (future_kwh / 3.0 * 60) | float(0) }}"
+        total_mins: "{{ (time_bank + time_future) | int }}"
+        off_time: "{{ (now() + timedelta(minutes=[0, total_mins]|max)).strftime('%H:%M:%S') }}"
+        is_by_script: "{{ is_state('input_boolean.ev_charge_by_script', 'on') }}"
+    - action: logbook.log
+      data:
+        name: "EV MONITOR"
+        message: >-
+          {% set mode = '(Low Solar Production) ' if (40 <= now().minute < 58 and bank_kwh < 0.5) else '' %}
+          {{ mode }}Energy Bank: {{ bank_kwh|round(2) }} kWh. Forecast: {{ future_kwh|round(2) }} kWh (Current Output: {{ cur_prod_kw }} kW).
+          Plan: {{ time_bank|int }}+{{ time_future|int }}={{ total_mins }} min. Scheduled Shutdown at {{ off_time }}
+    - choose:
+        - conditions:
+            - condition: template
+              value_template: |
+                {{ (now().minute >= 58 and now().hour != 17) or (is_on and is_by_script and total_mins <= 0) }}
+          sequence:
+            - action: logbook.log
+              data:
+                name: "--- SHELLY OFF ---"
+                message: "🔴 Automated Shelly Relay Shutdown"
+            - action: switch.turn_off
+              target:
+                entity_id: switch.shelly1pmgen4_garage
+            - action: input_boolean.turn_off
+              target:
+                entity_id: input_boolean.ev_charge_by_script
+        - conditions:
+            - condition: template
+              value_template: "{{ not is_on and bank_kwh >= 0.5 }}"
+          sequence:
+            - action: logbook.log
+              data:
+                name: "--- SHELLY ON ---"
+                message: "🟢 Automated Shelly Relay Startup: Sufficient Energy Bank Available"
+            - action: switch.turn_on
+              target:
+                entity_id: switch.shelly1pmgen4_garage
+            - action: input_boolean.turn_on
+              target:
+                entity_id: input_boolean.ev_charge_by_script
+        - conditions:
+            - condition: template
+              value_template: "{{ not is_on and 0.1 <= bank_kwh < 0.5 and 40 <= now().minute < 58 }}"
+          sequence:
+            - action: logbook.log
+              data:
+                name: "--- SHELLY ON ---"
+                message: "🟢 Automated Shelly Relay Startup: Low Solar Harvesting Window"
+            - action: switch.turn_on
+              target:
+                entity_id: switch.shelly1pmgen4_garage
+            - action: input_boolean.turn_on
+              target:
+                entity_id: input_boolean.ev_charge_by_script
+        - conditions:
+            - condition: template
+              value_template: "{{ is_on and is_by_script }}"
+          sequence:
+            - variables:
+                last_ch: "{{ states.switch.shelly1pmgen4_garage.last_changed }}"
+                work_time: "{{ ((now() - last_ch).total_seconds() / 60) | int }}"
+            - if:
+                - condition: template
+                  value_template: "{{ work_time >= total_mins }}"
+              then:
+                - action: logbook.log
+                  data:
+                    name: "--- SHELLY OFF ---"
+                    message: "🔴 Automated Shelly Relay Shutdown: Allocated Netting Window Expired"
+                - action: switch.turn_off
+                  target:
+                    entity_id: switch.shelly1pmgen4_garage
+                - action: input_boolean.turn_off
+                  target:
+                    entity_id: input_boolean.ev_charge_by_script
