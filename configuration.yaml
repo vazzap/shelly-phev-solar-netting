@@ -1,0 +1,178 @@
+# Home Assistant Core Integration Layout
+default_config:
+
+frontend:
+  themes: !include_dir_merge_named themes
+
+automation: !include automations.yaml
+script: !include scripts.yaml
+scene: !include scenes.yaml
+
+# Entity Customization
+homeassistant:
+  customize:
+    sensor.solar_energy_generation_hourly:
+      unit_of_measurement: "kWh"
+      device_class: energy
+      state_class: total_increasing
+
+    sensor.shellypro3em63_441d64650a70_energy_export_hourly:
+      unit_of_measurement: "kWh"
+      device_class: energy
+      state_class: total_increasing
+
+    sensor.ev_daily_total:
+      unit_of_measurement: "kWh"
+      state_class: total_increasing
+      device_class: energy
+
+# Template Sensor Definitions
+template:
+  - sensor:
+      # Real-time Telemetry Calculations from Shelly hardware
+      - name: "Shelly Energy Import kWh"
+        unique_id: shelly_import_kwh_final
+        unit_of_measurement: "kWh"
+        device_class: energy
+        state_class: total_increasing
+        state: "{{ states('sensor.energy_import_hourly') | float(0) | round(3) }}"
+
+      - name: "EV Energy Hourly Calculated"
+        unique_id: ev_energy_hourly_calc
+        unit_of_measurement: "kWh"
+        device_class: energy
+        state_class: total_increasing
+        state: "{{ states('sensor.shelly1pmgen4_garage_ev_charging_energy_hourly') | float(0) | round(3) }}"
+
+      # Dynamic Netting Formula Result
+      - name: "Hourly Net Energy Balance"
+        unique_id: hourly_net_energy_balance
+        unit_of_measurement: "kWh"
+        device_class: energy
+        state_class: total
+        state: >
+          {% set import = states('sensor.energy_import_hourly') | float(0) %}
+          {% set export = states('sensor.shellypro3em63_441d64650a70_energy_export_hourly') | float(0) %}
+          {{ (import - export) | round(3) }}
+        icon: >
+          {% set import = states('sensor.energy_import_hourly') | float(0) %}
+          {% set export = states('sensor.shellypro3em63_441d64650a70_energy_export_hourly') | float(0) %}
+          {% if (import - export) > 0 %}
+            mdi:transmission-tower-import
+          {% else %}
+            mdi:transmission-tower-export
+          {% endif %}
+
+      # Analytical Timeframe Net Summaries
+      - name: "Daily Net Energy Balance"
+        unique_id: daily_net_energy_balance
+        unit_of_measurement: "kWh"
+        device_class: energy
+        state_class: total
+        state: "{{ (states('sensor.import_daily')|float(0) - states('sensor.export_daily')|float(0)) | round(3) }}"
+
+      - name: "Monthly Net Energy Balance"
+        unique_id: monthly_net_energy_balance
+        unique_id: monthly_net_energy_balance
+        unit_of_measurement: "kWh"
+        device_class: energy
+        state_class: total
+        state: "{{ (states('sensor.import_monthly')|float(0) - states('sensor.export_monthly')|float(0)) | round(3) }}"
+
+      - name: "Yearly Net Energy Balance"
+        unique_id: yearly_net_energy_balance
+        unit_of_measurement: "kWh"
+        device_class: energy
+        state_class: total
+        state: "{{ (states('sensor.import_yearly')|float(0) - states('sensor.export_yearly')|float(0)) | round(3) }}"
+
+      # Mathematical representation of real-time load compensation
+      - name: "EV Net Balance Result"
+        unique_id: ev_net_balance_result
+        unit_of_measurement: "kWh"
+        device_class: energy
+        state_class: total
+        state: >
+          {% set ev = states('sensor.shelly1pmgen4_garage_ev_charging_energy_hourly') | float(0) %}
+          {% set surplus = states('sensor.hourly_net_energy_balance') | float(0) %}
+          {{ (ev + surplus) | round(2) }}
+
+      # Virtual Storage Allocation Calculation (80% Grid Compensation Factor)
+      - name: "Shelly Net Storage"
+        unique_id: shelly_net_storage
+        unit_of_measurement: "kWh"
+        device_class: energy
+        state_class: total_increasing
+        state: "{{ (states('sensor.shellypro3em63_441d64650a70_energy_export_hourly') | float(0) * 0.8) | round(2) }}"
+
+      # Dynamic Economic Pricing Tiers Tracker
+      - name: "Current Electricity Price G13"
+        unique_id: current_electricity_price_g13
+        unit_of_measurement: "PLN/kWh"
+        state: >
+          {% set h = now().hour %}
+          {% set w = now().weekday() %}
+          {% set is_holiday = is_state('binary_sensor.workday_sensor', 'off') %}
+          {% if w >= 5 or is_holiday %}
+            0.60
+          {% else %}
+            {% if h >= 16 and h < 21 %} 1.49
+            {% elif h >= 7 and h < 13 %} 0.90
+            {% else %} 0.62
+            {% endif %}
+          {% endif %}
+
+# Statistical Utility Trackers
+utility_meter:
+  energy_import_hourly:
+    source: sensor.shellypro3em63_441d64650a70_energy
+    cycle: hourly
+    unique_id: energy_import_hourly_meter
+
+  shellypro3em63_441d64650a70_energy_export_hourly:
+    source: sensor.shellypro3em63_441d64650a70_energy_returned
+    cycle: hourly
+    unique_id: energy_export_hourly_meter
+
+  import_daily:
+    source: sensor.shellypro3em63_441d64650a70_energy
+    cycle: daily
+  export_daily:
+    source: sensor.shellypro3em63_441d64650a70_energy_returned
+    cycle: daily
+
+  import_monthly:
+    source: sensor.shellypro3em63_441d64650a70_energy
+    cycle: monthly
+  export_monthly:
+    source: sensor.shellypro3em63_441d64650a70_energy_returned
+    cycle: monthly
+
+  import_yearly:
+    source: sensor.shellypro3em63_441d64650a70_energy
+    cycle: yearly
+  export_yearly:
+    source: sensor.shellypro3em63_441d64650a70_energy_returned
+    cycle: yearly
+
+  ev_daily_total:
+    source: sensor.shelly1pmgen4_garage_ev_charging_energy_hourly
+    cycle: daily
+    unique_id: ev_daily_total_meter
+
+# Analytical InfluxDB Target Export Entities
+influxdb:
+  include:
+    entities:
+      - sensor.shelly_energy_import_kwh
+      - sensor.shellypro3em63_441d64650a70_energy_export_hourly
+      - sensor.solar_energy_generation_hourly
+      - sensor.ev_energy_hourly_calc
+      - sensor.ev_daily_total
+      - sensor.shelly_net_storage
+      - sensor.current_electricity_price_g13
+      - sensor.hourly_net_energy_balance
+      - sensor.ev_net_balance_result
+      - sensor.daily_net_energy_balance
+      - sensor.monthly_net_energy_balance
+      - sensor.yearly_net_energy_balance
